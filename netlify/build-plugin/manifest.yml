@@ -1,0 +1,14 @@
+name: "@paymos/netlify"
+inputs:
+  - name: requireWebhookSecret
+    description: "Require PAYMOS_WEBHOOK_SECRET (whsec_*) to be configured during pre-build validation."
+    default: false
+    required: false
+  - name: requireProjectId
+    description: "Require PAYMOS_PROJECT_ID to be configured during pre-build validation."
+    default: false
+    required: false
+  - name: failOnMissingEnv
+    description: "Fail the Netlify build when required Paymos environment variables are missing. Invalid key prefixes, scope violations, or live/test mismatches always fail the build."
+    default: true
+    required: false

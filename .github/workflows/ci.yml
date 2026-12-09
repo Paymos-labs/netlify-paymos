@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - name: Verify zero source maps in dist/
+        run: |
+          if find dist -name '*.map' | grep -q .; then
+            echo "Found forbidden .map files in dist/" >&2
+            exit 1
+          fi
+      - name: Verify packed tarball ESM/CJS exports, strict build-plugin entry, and Netlify templates
+        run: |
+          TARBALL=$(npm pack --silent)
+          TMPDIR=$(mktemp -d)
+          tar -xzf "$TARBALL" -C "$TMPDIR"
+          rm -f "$TARBALL"
+          test ! -f "$TMPDIR/package/manifest.yml"
+          node -e "import('$TMPDIR/package/dist/esm/index.js').then((m) => { if (typeof m.PaymosNetlifyClient !== 'function' || typeof m.createPaymosCheckoutHandler !== 'function' || typeof m.createPaymosWebhookHandler !== 'function' || typeof m.createPaymosBuildPlugin !== 'function' || typeof m.validatePaymosEnv !== 'function' || typeof m.problemResponse !== 'function' || typeof m.signRequest !== 'function' || typeof m.verifyWebhookSignature !== 'function' || m.onPreBuild !== undefined) throw new Error('Invalid ESM exports'); console.log('Packed ESM OK:', Object.keys(m).length); })"
+          node -e "const m = require('$TMPDIR/package/dist/cjs/index.js'); if (typeof m.PaymosNetlifyClient !== 'function' || typeof m.createPaymosCheckoutHandler !== 'function' || typeof m.createPaymosWebhookHandler !== 'function' || typeof m.createPaymosBuildPlugin !== 'function' || typeof m.validatePaymosEnv !== 'function' || typeof m.problemResponse !== 'function' || typeof m.signRequest !== 'function' || typeof m.verifyWebhookSignature !== 'function' || m.onPreBuild !== undefined) throw new Error('Invalid CJS exports'); console.log('Packed CJS OK:', Object.keys(m).length);"
+          node -e "import('$TMPDIR/package/dist/esm/plugin.js').then((m) => { const keys = Object.keys(m); if (keys.length !== 1 || keys[0] !== 'onPreBuild' || typeof m.onPreBuild !== 'function') throw new Error('Invalid ESM build-plugin exports: ' + keys.join(',')); console.log('Packed ESM build-plugin OK'); })"
+          node -e "const m = require('$TMPDIR/package/dist/cjs/plugin.js'); const keys = Object.keys(m); if (keys.length !== 1 || keys[0] !== 'onPreBuild' || typeof m.onPreBuild !== 'function') throw new Error('Invalid CJS build-plugin exports: ' + keys.join(',')); console.log('Packed CJS build-plugin OK');"
+          node -e "import('$TMPDIR/package/netlify/build-plugin/index.js').then((m) => { const keys = Object.keys(m); if (keys.length !== 1 || keys[0] !== 'onPreBuild' || typeof m.onPreBuild !== 'function') throw new Error('Invalid build plugin bridge exports: ' + keys.join(',')); console.log('Packed Build Plugin Bridge OK'); })"
+          test -f "$TMPDIR/package/netlify/build-plugin/manifest.yml"
+          test -f "$TMPDIR/package/netlify/build-plugin/index.js"
+          test -f "$TMPDIR/package/netlify/functions/paymos-checkout.ts"
+          test -f "$TMPDIR/package/netlify/functions/paymos-webhook.ts"
+          test -f "$TMPDIR/package/netlify/edge-functions/paymos-webhook.ts"
+          rm -rf "$TMPDIR"
