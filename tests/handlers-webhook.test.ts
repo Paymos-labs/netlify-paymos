@@ -14,7 +14,7 @@ import {
 const SECRET = "whsec_test_secret";
 const NOW = 1700000000;
 const VALID_BODY =
-  '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","status":"paid","is_final":true}}';
+  '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123","status":"paid","is_final":true,"is_test":true}}';
 
 const EXPECTED_401_OBJECT = {
   type: "https://paymos.io/docs/errors/codes#invalid_signature",
@@ -490,7 +490,7 @@ describe("createPaymosWebhookHandler — anti-oracle, chunked 413, RFC 9457, and
 
   it("returns retryable 409 webhook_event_in_progress on concurrent in-flight delivery and recovers after transient failure", async () => {
     const raceBody =
-      '{"event_id":"evt_race_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_race"}}';
+      '{"event_id":"evt_race_1","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_race","is_test":true}}';
     const signed = await signWebhook({
       secret: SECRET,
       timestamp: NOW,
@@ -572,7 +572,7 @@ describe("createPaymosWebhookHandler — anti-oracle, chunked 413, RFC 9457, and
     expect(() => createMemoryWebhookStore({ maxEntries: 1.5 })).toThrow(PaymosConfigError);
 
     const makeEvent = (id: string) =>
-      `{"event_id":"${id}","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_${id}"}}`;
+      `{"event_id":"${id}","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_${id}","is_test":true}}`;
 
     const store = createMemoryWebhookStore({ maxEntries: 2 });
     const releaseResolvers: Array<() => void> = [];
@@ -627,5 +627,146 @@ describe("createPaymosWebhookHandler — anti-oracle, chunked 413, RFC 9457, and
     for (const resolve of releaseResolvers) resolve();
     expect((await hold1).status).toBe(200);
     expect((await hold2).status).toBe(200);
+  });
+
+  it("R10-A5-07: enforces explicit whsec_live_/whsec_test_ vs strict boolean data.is_test BEFORE store.claimEvent and onEvent", async () => {
+    const store = createMemoryWebhookStore();
+    const claimSpy = vi.spyOn(store, "claimEvent");
+    const onEvent = vi.fn();
+
+    const liveHandler = createPaymosWebhookHandler({
+      webhookSecret: "whsec_live_netlify_primary",
+      nowSeconds: NOW,
+      store,
+      onEvent,
+      logger: {},
+    });
+
+    const postSigned = async (
+      handler: ReturnType<typeof createPaymosWebhookHandler>,
+      signingSecret: string,
+      data: Record<string, unknown>,
+      eventId = "evt_env_netlify",
+    ) => {
+      const body = JSON.stringify({
+        event_id: eventId,
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: NOW,
+        data,
+      });
+      const signed = await signWebhook({ secret: signingSecret, timestamp: NOW, rawBody: body });
+      return handler(makeWebhookRequest(body, { [PAYMOS_WEBHOOK_SIGNATURE_HEADER]: signed.header }));
+    };
+
+    // 1. whsec_live_* rejects true, missing, null, strings, numbers BEFORE store.claimEvent and onEvent
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: true },
+      { invoice_id: "inv_2" },
+      { invoice_id: "inv_3", is_test: null },
+      { invoice_id: "inv_4", is_test: "false" },
+      { invoice_id: "inv_5", is_test: 0 },
+      { invoice_id: "inv_6", is_test: 1 },
+    ]) {
+      const res = await postSigned(liveHandler, "whsec_live_netlify_primary", badData);
+      expect(res.status).toBe(403);
+      assertRfc9457Headers(res);
+      expect(await res.json()).toEqual({
+        type: "https://paymos.io/docs/errors/codes#environment_mismatch",
+        title: "Forbidden",
+        status: 403,
+        detail: "Webhook event environment does not match the signing secret environment.",
+        code: "environment_mismatch",
+      });
+    }
+    expect(claimSpy).not.toHaveBeenCalled();
+    expect(onEvent).not.toHaveBeenCalled();
+
+    // Accepts strict boolean is_test: false
+    const liveOk = await postSigned(liveHandler, "whsec_live_netlify_primary", {
+      invoice_id: "inv_live_ok",
+      is_test: false,
+    });
+    expect(liveOk.status).toBe(200);
+    expect(claimSpy).toHaveBeenCalledTimes(1);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+
+    // 2. whsec_test_* rejects false, missing, "true", 1 BEFORE store.claimEvent and onEvent
+    const testStore = createMemoryWebhookStore();
+    const testClaimSpy = vi.spyOn(testStore, "claimEvent");
+    const testOnEvent = vi.fn();
+    const testHandler = createPaymosWebhookHandler({
+      webhookSecret: "whsec_test_netlify_primary",
+      nowSeconds: NOW,
+      store: testStore,
+      onEvent: testOnEvent,
+      logger: {},
+    });
+
+    for (const badData of [
+      { invoice_id: "inv_1", is_test: false },
+      { invoice_id: "inv_2" },
+      { invoice_id: "inv_3", is_test: "true" },
+      { invoice_id: "inv_4", is_test: 1 },
+    ]) {
+      const res = await postSigned(testHandler, "whsec_test_netlify_primary", badData);
+      expect(res.status).toBe(403);
+      assertRfc9457Headers(res);
+      expect((await res.json()).code).toBe("environment_mismatch");
+    }
+    expect(testClaimSpy).not.toHaveBeenCalled();
+    expect(testOnEvent).not.toHaveBeenCalled();
+
+    // 3. Rotated secrets array tracks exact matched secret prefix
+    const rotStore = createMemoryWebhookStore();
+    const rotClaimSpy = vi.spyOn(rotStore, "claimEvent");
+    const rotOnEvent = vi.fn();
+    const rotHandler = createPaymosWebhookHandler({
+      webhookSecret: ["whsec_live_rot_1", "whsec_test_rot_2"],
+      nowSeconds: NOW,
+      store: rotStore,
+      onEvent: rotOnEvent,
+      logger: {},
+    });
+
+    const rotBad = await postSigned(
+      rotHandler,
+      "whsec_test_rot_2",
+      { invoice_id: "inv_rot", is_test: false },
+      "evt_rot_bad",
+    );
+    expect(rotBad.status).toBe(403);
+    expect(rotClaimSpy).not.toHaveBeenCalled();
+    expect(rotOnEvent).not.toHaveBeenCalled();
+
+    const rotGoodTest = await postSigned(
+      rotHandler,
+      "whsec_test_rot_2",
+      { invoice_id: "inv_rot", is_test: true },
+      "evt_rot_ok_test",
+    );
+    expect(rotGoodTest.status).toBe(200);
+    const rotGoodLive = await postSigned(
+      rotHandler,
+      "whsec_live_rot_1",
+      { invoice_id: "inv_rot", is_test: false },
+      "evt_rot_ok_live",
+    );
+    expect(rotGoodLive.status).toBe(200);
+    expect(rotOnEvent).toHaveBeenCalledTimes(2);
+
+    // 4. Generic unprefixed whsec_* remains backwards compatible without data.is_test
+    const genericOnEvent = vi.fn();
+    const genericHandler = createPaymosWebhookHandler({
+      webhookSecret: "whsec_generic_custom",
+      nowSeconds: NOW,
+      onEvent: genericOnEvent,
+      logger: {},
+    });
+    const genericOk = await postSigned(genericHandler, "whsec_generic_custom", {
+      invoice_id: "inv_generic",
+    });
+    expect(genericOk.status).toBe(200);
+    expect(genericOnEvent).toHaveBeenCalledTimes(1);
   });
 });

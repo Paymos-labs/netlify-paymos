@@ -1,6 +1,6 @@
 {
   "name": "@paymos/netlify",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official Netlify Functions v2, Netlify Edge Functions (Deno), and Netlify Build Plugin integration for Paymos custodial crypto payment processing — Web Crypto HMAC-SHA256 Merchant API client, RFC 9457 ProblemDetails handlers, raw-body webhook verification, and pre-build environment validation.",
   "keywords": [
     "netlify",

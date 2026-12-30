@@ -1003,3 +1003,195 @@ export async function verifyWebhookSignature(
     skewSeconds,
   };
 }
+
+export interface VerifyWebhookSignatureWithMatchedSecretInput {
+  secret: string | readonly string[] | undefined | null;
+  secondarySecret?: string | undefined | null;
+  signatureHeader: string | undefined | null;
+  rawBody: string | Uint8Array;
+  nowSeconds?: number;
+  toleranceSeconds?: number;
+}
+
+export type WebhookVerificationWithMatchedSecretResult =
+  | {
+      readonly valid: true;
+      readonly timestamp: number;
+      readonly matchedSignature: string;
+      readonly matchedIndex: number;
+      readonly signatureCount: number;
+      readonly skewSeconds: number;
+      readonly matchedSecret: string;
+    }
+  | {
+      readonly valid: false;
+      readonly reason: WebhookVerificationFailureReason;
+      readonly message: string;
+      readonly timestamp?: number;
+      readonly skewSeconds?: number;
+    };
+
+/**
+ * Infers expected `data.is_test` from an explicit `whsec_live_` / `whsec_test_` prefix.
+ * Generic unprefixed `whsec_*` returns `null`.
+ */
+export function inferExpectedIsTestFromWebhookSecret(secret: string | undefined | null): boolean | null {
+  if (typeof secret !== "string") {
+    return null;
+  }
+  const trimmed = secret.trim();
+  if (trimmed.startsWith("whsec_live_")) {
+    return false;
+  }
+  if (trimmed.startsWith("whsec_test_")) {
+    return true;
+  }
+  return null;
+}
+
+function collectCandidateWebhookSecrets(
+  secret: string | readonly string[] | undefined | null,
+  secondarySecret?: string | undefined | null,
+): string[] | null {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+
+  const add = (value: unknown): boolean => {
+    if (typeof value !== "string" || value.trim() === "") {
+      return false;
+    }
+    if (!seen.has(value)) {
+      seen.add(value);
+      unique.push(value);
+    }
+    return true;
+  };
+
+  if (typeof secret === "string") {
+    if (!add(secret)) return null;
+  } else if (Array.isArray(secret)) {
+    if (secret.length === 0) return null;
+    for (const item of secret) {
+      if (!add(item)) return null;
+    }
+  } else {
+    return null;
+  }
+
+  if (secondarySecret !== undefined && secondarySecret !== null && secondarySecret !== "") {
+    if (!add(secondarySecret)) return null;
+  }
+
+  return unique.length > 0 ? unique : null;
+}
+
+/**
+ * Constant-time webhook signature verifier supporting single or rotated secrets and returning
+ * the exact `matchedSecret` on success without altering `verifyWebhookSignature`'s return shape.
+ */
+export async function verifyWebhookSignatureWithMatchedSecret(
+  input: VerifyWebhookSignatureWithMatchedSecretInput,
+): Promise<WebhookVerificationWithMatchedSecretResult> {
+  const candidateSecrets = collectCandidateWebhookSecrets(input.secret, input.secondarySecret);
+  if (!candidateSecrets) {
+    return {
+      valid: false,
+      reason: "empty_secret",
+      message: "Webhook signing secret is required.",
+    };
+  }
+
+  if (!isStringOrBytes(input.rawBody)) {
+    return {
+      valid: false,
+      reason: "invalid_body",
+      message: "Webhook rawBody must be a string or Uint8Array.",
+    };
+  }
+
+  const toleranceSeconds = input.toleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS;
+  if (
+    !Number.isSafeInteger(toleranceSeconds) ||
+    toleranceSeconds < MIN_WEBHOOK_TOLERANCE_SECONDS ||
+    toleranceSeconds > MAX_WEBHOOK_TOLERANCE_SECONDS
+  ) {
+    return {
+      valid: false,
+      reason: "invalid_tolerance",
+      message: `Replay tolerance must be an integer between ${MIN_WEBHOOK_TOLERANCE_SECONDS} and ${MAX_WEBHOOK_TOLERANCE_SECONDS} seconds.`,
+    };
+  }
+
+  const nowSeconds = input.nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(nowSeconds) || nowSeconds < 0) {
+    return {
+      valid: false,
+      reason: "invalid_timestamp",
+      message: "Reference Unix timestamp must be a non-negative integer.",
+    };
+  }
+
+  const parsed = parseWebhookSignatureHeader(input.signatureHeader);
+  if (!parsed) {
+    return {
+      valid: false,
+      reason: "malformed_header",
+      message: `Malformed ${PAYMOS_WEBHOOK_SIGNATURE_HEADER} header.`,
+    };
+  }
+
+  const skewSeconds = Math.abs(nowSeconds - parsed.timestamp);
+  if (skewSeconds > toleranceSeconds) {
+    return {
+      valid: false,
+      reason: "timestamp_skew",
+      message: `Webhook timestamp skew (${skewSeconds}s) exceeds the ${toleranceSeconds}s replay window.`,
+      timestamp: parsed.timestamp,
+      skewSeconds,
+    };
+  }
+
+  const payload = concatBytes(toBytes(`${parsed.timestamp}.`), toBytes(input.rawBody));
+  const candidateBuffers = parsed.signatures.map((hex) =>
+    hex.length === 64 ? hexToBytes(hex) : null,
+  );
+
+  let matchedIndex = -1;
+  let matchedSignature = "";
+  let matchedSecret = "";
+
+  // Evaluate every (secret, signature) pair in constant time without early exit.
+  for (const secret of candidateSecrets) {
+    const expectedBytes = await hmacSha256Bytes(secret, payload);
+    for (let index = 0; index < parsed.signatures.length; index += 1) {
+      const candidateBytes = candidateBuffers[index];
+      if (candidateBytes !== null && candidateBytes !== undefined && constantTimeEqual(candidateBytes, expectedBytes)) {
+        if (matchedIndex === -1) {
+          matchedIndex = index;
+          matchedSignature = parsed.signatures[index]!.toLowerCase();
+          matchedSecret = secret;
+        }
+      }
+    }
+  }
+
+  if (matchedIndex !== -1) {
+    return {
+      valid: true,
+      timestamp: parsed.timestamp,
+      matchedSignature,
+      matchedIndex,
+      signatureCount: parsed.signatures.length,
+      skewSeconds,
+      matchedSecret,
+    };
+  }
+
+  return {
+    valid: false,
+    reason: "signature_mismatch",
+    message: "Webhook signature did not match payload bytes.",
+    timestamp: parsed.timestamp,
+    skewSeconds,
+  };
+}

@@ -17,9 +17,10 @@ import {
   type PaymosNetworkInput,
 } from "./constants.js";
 import {
+  inferExpectedIsTestFromWebhookSecret,
   isValidHttpsUrl,
   parseWebhookSignatureHeader,
-  verifyWebhookSignature,
+  verifyWebhookSignatureWithMatchedSecret,
 } from "./crypto.js";
 import {
   PaymosApiError,
@@ -182,12 +183,18 @@ export interface PaymosWebhookContext {
 
 export type PaymosWebhookSecretResolver =
   | string
+  | readonly string[]
   | null
   | undefined
   | ((
       request: Request,
       context?: NetlifyContext,
-    ) => string | null | undefined | Promise<string | null | undefined>);
+    ) =>
+      | string
+      | readonly string[]
+      | null
+      | undefined
+      | Promise<string | readonly string[] | null | undefined>);
 
 export type WebhookClaimStatus = "claimed" | "duplicate" | "in_progress";
 
@@ -1169,7 +1176,7 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
     // 3. Resolve secret, tolerance, header name, reference clock, header syntax, timestamp skew,
     // and constant-time dual-v1 HMAC-SHA256 over exact raw bytes. Every failure returns the
     // byte-identical 401 invalid_signature response.
-    let resolvedSecret: string | null | undefined;
+    let resolvedSecret: string | readonly string[] | null | undefined;
     try {
       resolvedSecret =
         typeof options.webhookSecret === "function"
@@ -1182,10 +1189,20 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
       return invalidWebhookSignatureResponse();
     }
 
-    const secretRedactionList =
-      typeof resolvedSecret === "string" && resolvedSecret.length > 0 ? [resolvedSecret] : [];
+    const secretRedactionList: string[] =
+      typeof resolvedSecret === "string" && resolvedSecret.length > 0
+        ? [resolvedSecret]
+        : Array.isArray(resolvedSecret)
+          ? resolvedSecret.filter((s): s is string => typeof s === "string" && s.length > 0)
+          : [];
 
-    if (typeof resolvedSecret !== "string" || resolvedSecret.trim() === "") {
+    const hasValidSecret =
+      (typeof resolvedSecret === "string" && resolvedSecret.trim() !== "") ||
+      (Array.isArray(resolvedSecret) &&
+        resolvedSecret.length > 0 &&
+        resolvedSecret.every((item) => typeof item === "string" && item.trim() !== ""));
+
+    if (!hasValidSecret) {
       logServerDiagnostic(options.logger, "error", "Webhook signing secret is not configured.", {
         code: "empty_secret",
       });
@@ -1281,9 +1298,9 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
       return invalidWebhookSignatureResponse();
     }
 
-    let verification: Awaited<ReturnType<typeof verifyWebhookSignature>>;
+    let verification: Awaited<ReturnType<typeof verifyWebhookSignatureWithMatchedSecret>>;
     try {
-      verification = await verifyWebhookSignature({
+      verification = await verifyWebhookSignatureWithMatchedSecret({
         secret: resolvedSecret,
         signatureHeader,
         rawBody: rawBytes,
@@ -1348,6 +1365,37 @@ export function createPaymosWebhookHandler<TData = Record<string, unknown>>(
     }
 
     const event = parsed as PaymosWebhookEvent<TData>;
+
+    // 4b. Enforce explicit signing-secret prefix (`whsec_live_` / `whsec_test_`) vs strict boolean
+    // `data.is_test` strictly BEFORE deduplication claim and downstream handler dispatch.
+    const expectedIsTest = inferExpectedIsTestFromWebhookSecret(verification.matchedSecret);
+    if (expectedIsTest !== null) {
+      const dataObj = event.data as Record<string, unknown>;
+      const hasOwnIsTest = Object.prototype.hasOwnProperty.call(dataObj, "is_test");
+      if (
+        !hasOwnIsTest ||
+        typeof dataObj.is_test !== "boolean" ||
+        dataObj.is_test !== expectedIsTest
+      ) {
+        logServerDiagnostic(
+          options.logger,
+          "warn",
+          "Webhook event environment does not match matched signing secret prefix.",
+          {
+            eventId: event.event_id,
+            eventType: event.event_type,
+            code: "environment_mismatch",
+          },
+          secretRedactionList,
+        );
+        return problemResponse(
+          403,
+          "environment_mismatch",
+          "Webhook event environment does not match the signing secret environment.",
+        );
+      }
+    }
+
     const baseContext: Omit<PaymosWebhookContext, "duplicate"> = {
       request,
       ...(netlifyContext !== undefined ? { netlifyContext } : {}),
