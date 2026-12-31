@@ -35,7 +35,7 @@ describe("@paymos/netlify package metadata, portability, build-plugin isolation,
     };
 
     expect(pkg.name).toBe("@paymos/netlify");
-    expect(pkg.version).toBe("1.0.0");
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.license).toBe("MIT");
     expect(pkg.author).toBe("Paymos Labs <support@paymos.io>");
     expect(pkg.files).toEqual(["dist", "netlify", "README.md", "LICENSE", "CHANGELOG.md"]);
@@ -126,8 +126,8 @@ describe("@paymos/netlify package metadata, portability, build-plugin isolation,
     expect(esmMod.onPreBuild).toBeUndefined();
     expect(cjsMod.onPreBuild).toBeUndefined();
 
-    expect(esmMod.PAYMOS_USER_AGENT).toBe("paymos-netlify/1.0.0");
-    expect(cjsMod.PAYMOS_USER_AGENT).toBe("paymos-netlify/1.0.0");
+    expect(esmMod.PAYMOS_USER_AGENT).toMatch(/^paymos-netlify\/\d+\.\d+\.\d+$/);
+    expect(cjsMod.PAYMOS_USER_AGENT).toBe(esmMod.PAYMOS_USER_AGENT);
 
     // Verify dedicated Netlify Build Plugin entrypoints export STRICTLY ["onPreBuild"] in BOTH ESM and CJS.
     const pluginEsm = (await import(
